@@ -51,6 +51,16 @@ internal static class AudioWaveformService
         int bufferFrames = Math.Max(1, 16_384 / channels);
         float[] buffer = new float[bufferFrames * channels];
 
+        // NVorbis 0.10.4 (the version pulled in by NAudio.Vorbis 1.5.0) can
+        // dead-loop when a read runs past the end of a Vorbis stream. Clamp
+        // every request to the bytes the WaveStream says are left; this is the
+        // same guard NAudio.Vorbis added for its 3.0 release. Without it, the
+        // final partial read of some OGG assets never returns.
+        bool clampToStreamLength =
+            reader is VorbisWaveReader &&
+            reader.Length > 0 &&
+            reader.WaveFormat.BlockAlign > 0;
+
         long framePosition = 0;
         long samplesRead = 0;
         double sumSquares = 0;
@@ -60,7 +70,27 @@ internal static class AudioWaveformService
         while (framePosition < MaximumFramesToInspect)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            int read = samples.Read(buffer, 0, buffer.Length);
+
+            int request = buffer.Length;
+            if (clampToStreamLength)
+            {
+                long remainingBytes = reader.Length - reader.Position;
+                if (remainingBytes <= 0)
+                    break;
+
+                long remainingFrames = remainingBytes / reader.WaveFormat.BlockAlign;
+                if (remainingFrames <= 0)
+                    break;
+
+                long remainingSamples = remainingFrames * channels;
+                remainingSamples -= remainingSamples % channels;
+                if (remainingSamples <= 0)
+                    break;
+
+                request = (int)Math.Min(buffer.Length, remainingSamples);
+            }
+
+            int read = samples.Read(buffer, 0, request);
             if (read <= 0)
                 break;
 
